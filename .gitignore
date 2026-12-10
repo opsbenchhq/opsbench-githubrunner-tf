@@ -4,3 +4,4 @@
 *.tfstate.*
 !terraform.tfvars.example
 crash.log
+terraform.tfvars
