@@ -53,6 +53,12 @@ apt-get update -q
 apt-get install -y -q docker.io docker-buildx docker-compose-v2 git gh jq unzip curl \
   build-essential python3-venv python3-pip
 systemctl enable --now docker
+# k3s lab clusters need br_netfilter: without it a pod's reply from a Service backend on the same bridge
+# skips conntrack and every ClusterIP times out. Loaded here (and at every boot) instead of in each CI run.
+modprobe br_netfilter
+echo br_netfilter > /etc/modules-load.d/br_netfilter.conf
+printf 'net.bridge.bridge-nf-call-iptables = 1\nnet.bridge.bridge-nf-call-ip6tables = 1\n' > /etc/sysctl.d/99-br-netfilter.conf
+sysctl --system >/dev/null
 
 if ! command -v aws >/dev/null; then
   curl -fsSL https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip -o /tmp/awscliv2.zip
@@ -84,10 +90,11 @@ chown -R runner:runner /home/runner
 # (for our label) than idle runners already waiting on it.
 queued_jobs() {
   local r=$1 total=0 n id
-  for st in queued in_progress; do
+  # Same run states as the scaler (OPSB-27): a "pending" or "requested" run can hold queued jobs.
+  for st in queued in_progress pending waiting requested; do
     for id in $(gh_api "https://api.github.com/repos/$r/actions/runs?status=$st&per_page=100" | jq -r '.workflow_runs[].id'); do
       n=$(gh_api "https://api.github.com/repos/$r/actions/runs/$id/jobs?filter=latest&per_page=100" \
-        | jq --arg l "$RUNNER_LABEL" '[.jobs[] | select(.status == "queued" and (.labels | index($l)))] | length')
+        | jq --arg l "$RUNNER_LABEL" '[.jobs[] | select((.status == "queued" or .status == "pending" or .status == "requested") and (.labels | index($l)))] | length')
       total=$(( total + n ))
     done
   done

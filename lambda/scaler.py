@@ -49,15 +49,23 @@ def _gh(repo: str, path: str) -> dict:
         return json.load(resp)
 
 
+# Run states that can still hold a job needing a runner. GitHub sometimes marks a run "pending" or
+# "requested" before "queued"; counting only queued/in_progress let such a run wait 30 minutes (OPSB-27).
+# "waiting" is a run held for an environment approval: its other jobs may already be queued.
+RUN_STATES = ("queued", "in_progress", "pending", "waiting", "requested")
+# Job states that need (or hold) a runner. A job "waiting" for an approval needs none yet, so it is not counted.
+JOB_STATES = ("queued", "in_progress", "pending", "requested")
+
+
 def _wanted_jobs() -> int:
-    """Jobs with our label that are queued or running, across every repo we serve."""
+    """Jobs with our label that are waiting for a runner or running, across every repo we serve."""
     count = 0
     for repo in REPOS:
-        for status in ("queued", "in_progress"):
+        for status in RUN_STATES:
             runs = _gh(repo, f"actions/runs?status={status}&per_page=100")["workflow_runs"]
             for run in runs:
                 jobs = _gh(repo, f"actions/runs/{run['id']}/jobs?filter=latest&per_page=100")["jobs"]
-                count += sum(1 for j in jobs if j["status"] in ("queued", "in_progress") and LABEL in j["labels"])
+                count += sum(1 for j in jobs if j["status"] in JOB_STATES and LABEL in j["labels"])
     return count
 
 
