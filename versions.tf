@@ -40,3 +40,10 @@ provider "github" {
   owner = var.github_owner
   token = data.aws_ssm_parameter.github_pat.value
 }
+
+# Same PAT, for the webhooks on the organization's repos.
+provider "github" {
+  alias = "org"
+  owner = var.github_org
+  token = data.aws_ssm_parameter.github_pat.value
+}

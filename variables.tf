@@ -27,6 +27,26 @@ variable "github_repos" {
   default     = ["devops-labs"]
 }
 
+variable "github_org" {
+  description = "A GitHub organization whose repos (github_org_repos) the same runners also serve."
+  type        = string
+  default     = "opsbenchhq"
+}
+
+variable "github_org_repos" {
+  description = "Repos under github_org the runners serve (names only). The PAT must reach them."
+  type        = list(string)
+  default     = []
+}
+
+locals {
+  # Every repo the runners serve, as owner/name: the scaler watches them and a runner registers to one of them.
+  all_repos = concat(
+    [for r in var.github_repos : "${var.github_owner}/${r}"],
+    [for r in var.github_org_repos : "${var.github_org}/${r}"],
+  )
+}
+
 variable "github_pat_parameter" {
   description = "SSM Parameter Store name (SecureString, Standard tier) holding the fine-grained PAT. Create it by hand before the first apply."
   type        = string

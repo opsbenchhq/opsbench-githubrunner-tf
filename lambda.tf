@@ -21,7 +21,7 @@ resource "aws_lambda_function" "scaler" {
 
   environment {
     variables = {
-      GITHUB_REPOS             = join(",", [for r in var.github_repos : "${var.github_owner}/${r}"])
+      GITHUB_REPOS             = join(",", local.all_repos)
       RUNNER_LABEL             = var.runner_label
       ASG_NAME                 = aws_autoscaling_group.runners.name
       PAT_PARAMETER            = var.github_pat_parameter

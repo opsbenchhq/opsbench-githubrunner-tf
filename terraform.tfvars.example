@@ -4,6 +4,7 @@
 # aws_profile   = "devopslab"
 # github_owner  = "limanalhassan"
 # github_repos  = ["devops-labs"]
+# github_org_repos = ["opsbench-installation"]  # repos under github_org (default opsbenchhq)
 # runner_label  = "aws-m7i"
 
 # max_runners                     = 3

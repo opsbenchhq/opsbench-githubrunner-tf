@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import json
 import os
+import urllib.error
 import urllib.request
 
 import boto3
@@ -61,11 +62,21 @@ def _wanted_jobs() -> int:
     """Jobs with our label that are waiting for a runner or running, across every repo we serve."""
     count = 0
     for repo in REPOS:
-        for status in RUN_STATES:
-            runs = _gh(repo, f"actions/runs?status={status}&per_page=100")["workflow_runs"]
-            for run in runs:
-                jobs = _gh(repo, f"actions/runs/{run['id']}/jobs?filter=latest&per_page=100")["jobs"]
-                count += sum(1 for j in jobs if j["status"] in JOB_STATES and LABEL in j["labels"])
+        # One repo the token cannot read (404, 403, a timeout) must not stop scaling for the others.
+        try:
+            count += _repo_jobs(repo)
+        except (urllib.error.URLError, TimeoutError, KeyError) as err:
+            print(json.dumps({"repo": repo, "skipped": str(err)}))
+    return count
+
+
+def _repo_jobs(repo: str) -> int:
+    count = 0
+    for status in RUN_STATES:
+        runs = _gh(repo, f"actions/runs?status={status}&per_page=100")["workflow_runs"]
+        for run in runs:
+            jobs = _gh(repo, f"actions/runs/{run['id']}/jobs?filter=latest&per_page=100")["jobs"]
+            count += sum(1 for j in jobs if j["status"] in JOB_STATES and LABEL in j["labels"])
     return count
 
 
