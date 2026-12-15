@@ -86,29 +86,36 @@ curl -fsSL "https://github.com/actions/runner/releases/download/v$VERSION/action
 "$RDIR/bin/installdependencies.sh"
 chown -R runner:runner /home/runner
 
-# Several repos share this pool: register to the first repo with more queued jobs
-# (for our label) than idle runners already waiting on it.
-queued_jobs() {
-  local r=$1 total=0 n id
+# Several repos share this pool. Of the repos with more queued jobs (for our label) than idle runners
+# already waiting on them, register to the one whose oldest queued job has waited longest. Taking the
+# first such repo in the list let a big CI run in devops-labs starve a single installer build in a
+# later repo for over an hour (2026-12-15).
+queued_jobs() { # prints "<queued jobs> <oldest one's creation time, epoch seconds; 0 when none>"
+  local r=$1 total=0 oldest=0 n t id
   # Same run states as the scaler (OPSB-27): a "pending" or "requested" run can hold queued jobs.
   for st in queued in_progress pending waiting requested; do
     for id in $(gh_api "https://api.github.com/repos/$r/actions/runs?status=$st&per_page=100" | jq -r '.workflow_runs[].id'); do
-      n=$(gh_api "https://api.github.com/repos/$r/actions/runs/$id/jobs?filter=latest&per_page=100" \
-        | jq --arg l "$RUNNER_LABEL" '[.jobs[] | select((.status == "queued" or .status == "pending" or .status == "requested") and (.labels | index($l)))] | length')
+      read -r n t < <(gh_api "https://api.github.com/repos/$r/actions/runs/$id/jobs?filter=latest&per_page=100" \
+        | jq -r --arg l "$RUNNER_LABEL" '[.jobs[] | select((.status == "queued" or .status == "pending" or .status == "requested") and (.labels | index($l)))]
+            | "\(length) \((map(.created_at | fromdateiso8601) | min) // 0)"')
+      [ -n "$n" ] || n=0; [ -n "$t" ] || t=0  # an unreadable answer counts as no queued jobs
       total=$(( total + n ))
+      if [ "$n" -gt 0 ] && { [ "$oldest" -eq 0 ] || [ "$t" -lt "$oldest" ]; }; then oldest=$t; fi
     done
   done
-  echo "$total"
+  echo "$total $oldest"
 }
 idle_runners() {
   gh_api "https://api.github.com/repos/$1/actions/runners?per_page=100" \
     | jq --arg l "$RUNNER_LABEL" '[.runners[] | select(.status == "online" and .busy == false and (.labels | map(.name) | index($l)))] | length'
 }
 REPO=""
+BEST=0
 for r in $REPOS; do
-  q=$(queued_jobs "$r" || echo 0); idle=$(idle_runners "$r" || echo 0)
-  log "repo $r: $q queued, $idle idle runners"
-  if [ "$q" -gt "$idle" ]; then REPO=$r; break; fi
+  read -r q oldest < <(queued_jobs "$r" || echo "0 0"); idle=$(idle_runners "$r" || echo 0)
+  [ -n "$q" ] || q=0; [ -n "$oldest" ] || oldest=0
+  log "repo $r: $q queued (oldest since $oldest), $idle idle runners"
+  if [ "$q" -gt "$idle" ] && { [ -z "$REPO" ] || [ "$oldest" -lt "$BEST" ]; }; then REPO=$r; BEST=$oldest; fi
 done
 if [ -z "$REPO" ]; then
   # Another runner already took the job (or it was cancelled): leave instead of idling.
