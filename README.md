@@ -561,6 +561,28 @@ CI jobs will queue forever.
 
 ---
 
+## 12. Two accounts (since 2026-12-17)
+
+Two runner pools serve the same label (`aws-m7i`), 16 runners each:
+
+| Pool | Where | Run from | State |
+|---|---|---|---|
+| 1 | profile `devopslab`, us-east-1 (free-tier credits) | repo root: `terraform plan/apply` | `terraform.tfstate` in the root |
+| 2 | profile `opsbench-dev`, ca-central-1 | `accounts/opsbench-dev`: `terragrunt plan/apply` | `accounts/opsbench-dev/terraform.tfstate` |
+
+- Pool 2 sets `overflow_after = 16`: it only starts runners for jobs beyond pool 1's 16, so the two never both
+  start a runner for the same job. Workflows allow up to 32 jobs at once (`max-parallel`).
+- Each pool reads two tokens from its own Parameter Store: `/gh-runners/devops-labs/pat` (owner limanalhassan)
+  and `/gh-runners/opsbenchhq/pat` (owner opsbenchhq). A fine-grained token reaches one owner only. Rotate both
+  in both accounts.
+- No Terraform workspaces: each pool has its own folder and state file.
+
+**When the devopslab credits run out** (opsbench-dev becomes the only pool):
+1. In `accounts/opsbench-dev/terragrunt.hcl` set `overflow_after = 0`, then `terragrunt apply`. Pool 2 now
+   answers every job.
+2. In the repo root, `terraform destroy` (profile devopslab).
+3. In the workflows, set `max-parallel` back to 16, or raise pool 2's quota and `max_runners` first.
+
 ## Notes
 
 - **State is local** (`terraform.tfstate`). It contains the PAT and the webhook secret.

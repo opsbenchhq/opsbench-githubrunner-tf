@@ -6,6 +6,16 @@ data "aws_ssm_parameter" "github_pat" {
   with_decryption = true
 }
 
+locals {
+  org_pat_parameter = coalesce(var.github_org_pat_parameter, var.github_pat_parameter)
+}
+
+# The token for the organization's repos (the same parameter when github_org_pat_parameter is null).
+data "aws_ssm_parameter" "github_org_pat" {
+  name            = local.org_pat_parameter
+  with_decryption = true
+}
+
 resource "random_password" "webhook_secret" {
   length  = 40
   special = false

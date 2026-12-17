@@ -28,7 +28,7 @@ resource "aws_iam_role_policy" "runner" {
         Sid      = "ReadPat"
         Effect   = "Allow"
         Action   = "ssm:GetParameter"
-        Resource = data.aws_ssm_parameter.github_pat.arn
+        Resource = distinct([data.aws_ssm_parameter.github_pat.arn, data.aws_ssm_parameter.github_org_pat.arn])
       },
       {
         Sid      = "TerminateSelf"
@@ -74,7 +74,7 @@ resource "aws_iam_role_policy" "scaler" {
       {
         Effect   = "Allow"
         Action   = "ssm:GetParameter"
-        Resource = [data.aws_ssm_parameter.github_pat.arn, aws_ssm_parameter.webhook_secret.arn]
+        Resource = distinct([data.aws_ssm_parameter.github_pat.arn, data.aws_ssm_parameter.github_org_pat.arn, aws_ssm_parameter.webhook_secret.arn])
       },
       {
         Effect   = "Allow"

@@ -24,7 +24,13 @@ REPOS = [r.strip() for r in os.environ["GITHUB_REPOS"].split(",") if r.strip()]
 LABEL = os.environ["RUNNER_LABEL"]
 ASG_NAME = os.environ["ASG_NAME"]
 PAT_PARAM = os.environ["PAT_PARAMETER"]
+# A fine-grained token reaches one owner only, so the organization's repos may have their own token.
+ORG_PAT_PARAM = os.environ.get("ORG_PAT_PARAMETER") or PAT_PARAM
+GITHUB_ORG = os.environ.get("GITHUB_ORG", "")
 SECRET_PARAM = os.environ["WEBHOOK_SECRET_PARAMETER"]
+# A second account's pool sets this to the first pool's size: it only takes the jobs beyond it, so the
+# two pools never both start a runner for the same job. 0 (the first pool): every wanted job counts.
+OVERFLOW_AFTER = int(os.environ.get("OVERFLOW_AFTER", "0") or 0)
 
 ssm = boto3.client("ssm")
 asg = boto3.client("autoscaling")
@@ -37,11 +43,15 @@ def _param(name: str) -> str:
     return _params[name]
 
 
+def _token_param(repo: str) -> str:
+    return ORG_PAT_PARAM if GITHUB_ORG and repo.startswith(f"{GITHUB_ORG}/") else PAT_PARAM
+
+
 def _gh(repo: str, path: str) -> dict:
     req = urllib.request.Request(
         f"https://api.github.com/repos/{repo}/{path}",
         headers={
-            "Authorization": f"Bearer {_param(PAT_PARAM)}",
+            "Authorization": f"Bearer {_param(_token_param(repo))}",
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
         },
@@ -83,10 +93,16 @@ def _repo_jobs(repo: str) -> int:
 def reconcile() -> dict:
     group = asg.describe_auto_scaling_groups(AutoScalingGroupNames=[ASG_NAME])["AutoScalingGroups"][0]
     current, maximum = group["DesiredCapacity"], group["MaxSize"]
-    target = min(maximum, _wanted_jobs())
+    target = min(maximum, max(0, _wanted_jobs() - OVERFLOW_AFTER))
     if target > current:
         asg.set_desired_capacity(AutoScalingGroupName=ASG_NAME, DesiredCapacity=target, HonorCooldown=False)
-    result = {"current": current, "target": target, "max": maximum, "scaled": target > current}
+    result = {
+        "current": current,
+        "target": target,
+        "max": maximum,
+        "overflow_after": OVERFLOW_AFTER,
+        "scaled": target > current,
+    }
     print(json.dumps(result))
     return result
 

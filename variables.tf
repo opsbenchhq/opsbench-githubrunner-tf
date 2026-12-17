@@ -33,6 +33,12 @@ variable "github_org" {
   default     = "opsbenchhq"
 }
 
+variable "github_org_pat_parameter" {
+  description = "SSM parameter holding the token for github_org's repos. A fine-grained token reaches one owner only, so the org needs its own. Null: the same token as github_pat_parameter."
+  type        = string
+  default     = null
+}
+
 variable "github_org_repos" {
   description = "Repos under github_org the runners serve (names only). The PAT must reach them."
   type        = list(string)
@@ -68,6 +74,12 @@ variable "max_runners" {
   description = "Hard cap on instances running at once (each uses 2 vCPU of your quota)."
   type        = number
   default     = 3
+}
+
+variable "overflow_after" {
+  description = "0 for the first account's pool. A second account's pool sets the first pool's max_runners: it starts runners only for the jobs beyond that, so the two pools never both answer the same job."
+  type        = number
+  default     = 0
 }
 
 variable "on_demand_base_capacity" {

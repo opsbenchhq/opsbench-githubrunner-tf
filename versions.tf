@@ -45,5 +45,5 @@ provider "github" {
 provider "github" {
   alias = "org"
   owner = var.github_org
-  token = data.aws_ssm_parameter.github_pat.value
+  token = data.aws_ssm_parameter.github_org_pat.value
 }

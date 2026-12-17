@@ -45,6 +45,8 @@ resource "aws_launch_template" "runner" {
     region                = var.region
     asg_name              = local.asg_name
     pat_parameter         = var.github_pat_parameter
+    org_pat_parameter     = local.org_pat_parameter
+    github_org            = var.github_org
     repos                 = join(" ", local.all_repos)
     runner_label          = var.runner_label
     idle_timeout_minutes  = var.idle_timeout_minutes

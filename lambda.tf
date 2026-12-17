@@ -25,7 +25,10 @@ resource "aws_lambda_function" "scaler" {
       RUNNER_LABEL             = var.runner_label
       ASG_NAME                 = aws_autoscaling_group.runners.name
       PAT_PARAMETER            = var.github_pat_parameter
+      ORG_PAT_PARAMETER        = local.org_pat_parameter
+      GITHUB_ORG               = var.github_org
       WEBHOOK_SECRET_PARAMETER = aws_ssm_parameter.webhook_secret.name
+      OVERFLOW_AFTER           = tostring(var.overflow_after)
     }
   }
 
