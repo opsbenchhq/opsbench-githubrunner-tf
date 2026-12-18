@@ -1,7 +1,13 @@
 #!/bin/bash
 # Rendered by Terraform. Writes the runner config and a systemd unit, then starts it.
-# Bash in the script body below avoids the "dollar + brace" form because Terraform
-# templates would try to interpolate it.
+# Bash in the script body below avoids the "dollar + brace" and "percent + brace" forms because
+# Terraform templates would try to interpolate them.
+#
+# Two kinds of machine image work with this script:
+# - the baked runner image (AMI name gh-runner-*, built with Packer): every tool and the actions runner
+#   are already there, and the file /etc/gh-runner-image says so. Nothing is installed at boot.
+# - plain Ubuntu 24.04 (the fallback before the first image build): everything is installed at boot.
+#   The install steps here and the runner image's install script must stay the same.
 set -euo pipefail
 
 mkdir -p /opt/gh-runner
@@ -14,6 +20,7 @@ GITHUB_ORG=${github_org}
 REPOS="${repos}"
 RUNNER_LABEL=${runner_label}
 IDLE_TIMEOUT_MINUTES=${idle_timeout_minutes}
+REPICK_MINUTES=${repick_minutes}
 MAX_JOB_MINUTES=${max_job_minutes}
 KEEP_FAILED_INSTANCES=${keep_failed_instances}
 ENV
@@ -33,6 +40,7 @@ imds() {
 }
 
 INSTANCE_ID=$(imds instance-id)
+BOOT=$(date +%s)
 
 # Always leave: drop scale-in protection, terminate, and lower the ASG's desired count.
 finish() {
@@ -49,29 +57,40 @@ finish() {
 }
 trap finish EXIT
 
-log "installing packages"
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -q
-apt-get install -y -q docker.io docker-buildx docker-compose-v2 git gh jq unzip curl \
-  build-essential python3-venv python3-pip
+RDIR=/home/runner/actions-runner
+# Keep this list the same as PACKAGES in the runner image's install script.
+PACKAGES="docker.io docker-buildx docker-compose-v2 git gh jq unzip curl build-essential python3-venv python3-pip"
+
+BAKED_RUNNER_VERSION=""
+if [ -f /etc/gh-runner-image ]; then
+  # The baked image: tools, runner user, sudoers, sysctl and the runner itself are already there.
+  BAKED_RUNNER_VERSION=$(sed -n 's/^RUNNER_VERSION=//p' /etc/gh-runner-image)
+  log "baked image (built $(sed -n 's/^BUILT_AT=//p' /etc/gh-runner-image), runner $BAKED_RUNNER_VERSION): no installs"
+else
+  log "plain Ubuntu: installing packages"
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -q
+  # shellcheck disable=SC2086 # the list is meant to split into words
+  apt-get install -y -q $PACKAGES
+  echo br_netfilter > /etc/modules-load.d/br_netfilter.conf
+  printf 'net.bridge.bridge-nf-call-iptables = 1\nnet.bridge.bridge-nf-call-ip6tables = 1\n' > /etc/sysctl.d/99-br-netfilter.conf
+
+  if ! command -v aws >/dev/null; then
+    curl -fsSL https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip -o /tmp/awscliv2.zip
+    unzip -q /tmp/awscliv2.zip -d /tmp
+    /tmp/aws/install
+  fi
+
+  id runner >/dev/null 2>&1 || useradd -m -s /bin/bash runner
+  usermod -aG docker runner
+  echo 'runner ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/runner
+  chmod 440 /etc/sudoers.d/runner
+fi
 systemctl enable --now docker
 # k3s lab clusters need br_netfilter: without it a pod's reply from a Service backend on the same bridge
-# skips conntrack and every ClusterIP times out. Loaded here (and at every boot) instead of in each CI run.
+# skips conntrack and every ClusterIP times out. modules-load.d loads it at every boot; this makes sure.
 modprobe br_netfilter
-echo br_netfilter > /etc/modules-load.d/br_netfilter.conf
-printf 'net.bridge.bridge-nf-call-iptables = 1\nnet.bridge.bridge-nf-call-ip6tables = 1\n' > /etc/sysctl.d/99-br-netfilter.conf
 sysctl --system >/dev/null
-
-if ! command -v aws >/dev/null; then
-  curl -fsSL https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip -o /tmp/awscliv2.zip
-  unzip -q /tmp/awscliv2.zip -d /tmp
-  /tmp/aws/install
-fi
-
-id runner >/dev/null 2>&1 || useradd -m -s /bin/bash runner
-usermod -aG docker runner
-echo 'runner ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/runner
-chmod 440 /etc/sudoers.d/runner
 
 PAT=$(aws ssm get-parameter --name "$PAT_PARAMETER" --with-decryption --query Parameter.Value --output text)
 ORG_PAT=$PAT
@@ -82,17 +101,36 @@ fi
 gh_api() {
   local tok=$PAT
   case "$*" in *"/repos/$GITHUB_ORG/"*) tok=$ORG_PAT ;; esac
-  curl -fsSL -H "Authorization: Bearer $tok" -H "Accept: application/vnd.github+json" \
+  # The time limits matter: a call that hangs would hold the job loop, and with it the instance.
+  curl -fsSL --connect-timeout 10 --max-time 60 -H "Authorization: Bearer $tok" -H "Accept: application/vnd.github+json" \
     -H "X-GitHub-Api-Version: 2022-11-28" "$@"
 }
 
-log "downloading actions runner"
-VERSION=$(gh_api https://api.github.com/repos/actions/runner/releases/latest | jq -r .tag_name | sed 's/^v//')
-RDIR=/home/runner/actions-runner
-mkdir -p "$RDIR"
-curl -fsSL "https://github.com/actions/runner/releases/download/v$VERSION/actions-runner-linux-x64-$VERSION.tar.gz" \
-  | tar -xz -C "$RDIR"
-"$RDIR/bin/installdependencies.sh"
+# The runner. Baked image: keep the baked runner unless GitHub has a newer release; then only the
+# tarball is fetched (its dependencies are in the image), and a failed download keeps the baked one.
+# Plain Ubuntu: the latest release and its dependencies.
+LATEST=$(gh_api https://api.github.com/repos/actions/runner/releases/latest | jq -r .tag_name | sed 's/^v//' || true)
+if [ -n "$BAKED_RUNNER_VERSION" ]; then
+  if [ -n "$LATEST" ] && [ "$LATEST" != "$BAKED_RUNNER_VERSION" ] &&
+    [ "$(printf '%s\n%s\n' "$BAKED_RUNNER_VERSION" "$LATEST" | sort -V | tail -n1)" = "$LATEST" ]; then
+    log "updating the baked runner $BAKED_RUNNER_VERSION to $LATEST"
+    rm -rf "$RDIR.new" && mkdir -p "$RDIR.new"
+    if curl -fsSL "https://github.com/actions/runner/releases/download/v$LATEST/actions-runner-linux-x64-$LATEST.tar.gz" \
+      | tar -xz -C "$RDIR.new"; then
+      rm -rf "$RDIR" && mv "$RDIR.new" "$RDIR"
+    else
+      log "update failed; using the baked runner $BAKED_RUNNER_VERSION"
+      rm -rf "$RDIR.new"
+    fi
+  fi
+else
+  [ -n "$LATEST" ] || { log "cannot read the latest runner version"; exit 1; }
+  log "downloading actions runner $LATEST"
+  mkdir -p "$RDIR"
+  curl -fsSL "https://github.com/actions/runner/releases/download/v$LATEST/actions-runner-linux-x64-$LATEST.tar.gz" \
+    | tar -xz -C "$RDIR"
+  "$RDIR/bin/installdependencies.sh"
+fi
 chown -R runner:runner /home/runner
 
 # Several repos share this pool. Of the repos with more queued jobs (for our label) than idle runners
@@ -118,56 +156,99 @@ idle_runners() {
   gh_api "https://api.github.com/repos/$1/actions/runners?per_page=100" \
     | jq --arg l "$RUNNER_LABEL" '[.runners[] | select(.status == "online" and .busy == false and (.labels | map(.name) | index($l)))] | length'
 }
-REPO=""
-BEST=0
-for r in $REPOS; do
-  read -r q oldest < <(queued_jobs "$r" || echo "0 0"); idle=$(idle_runners "$r" || echo 0)
-  [ -n "$q" ] || q=0; [ -n "$oldest" ] || oldest=0
-  log "repo $r: $q queued (oldest since $oldest), $idle idle runners"
-  if [ "$q" -gt "$idle" ] && { [ -z "$REPO" ] || [ "$oldest" -lt "$BEST" ]; }; then REPO=$r; BEST=$oldest; fi
-done
-if [ -z "$REPO" ]; then
-  # Another runner already took the job (or it was cancelled): leave instead of idling.
-  log "no repo has a waiting job; shutting down"
-  exit 0
-fi
-log "serving $REPO"
+pick_repo() { # sets REPO to the repo to serve, or to "" when no repo has a waiting job
+  local r q oldest idle best=0
+  REPO=""
+  for r in $REPOS; do
+    read -r q oldest < <(queued_jobs "$r" || echo "0 0"); idle=$(idle_runners "$r" || echo 0)
+    [ -n "$q" ] || q=0; [ -n "$oldest" ] || oldest=0; [ -n "$idle" ] || idle=0
+    log "repo $r: $q queued (oldest since $oldest), $idle idle runners"
+    if [ "$q" -gt "$idle" ] && { [ -z "$REPO" ] || [ "$oldest" -lt "$best" ]; }; then REPO=$r; best=$oldest; fi
+  done
+}
+runner_busy() { # prints true, false, or unknown when GitHub cannot be read
+  gh_api "https://api.github.com/repos/$REPO/actions/runners/$RUNNER_ID" | jq -r .busy 2>/dev/null || echo unknown
+}
+# GitHub refuses to delete a runner that is running a job, so a busy runner is never removed here.
+deregister() {
+  gh_api -X DELETE "https://api.github.com/repos/$REPO/actions/runners/$RUNNER_ID" >/dev/null
+}
+stop_listener() { # only after a successful deregister: the runner has no job
+  kill "$PID" 2>/dev/null || true
+  for _ in 1 2 3 4 5 6; do kill -0 "$PID" 2>/dev/null || break; sleep 5; done
+  pkill -KILL -u runner -f Runner.Listener 2>/dev/null || true
+  wait "$PID" 2>/dev/null || true
+  # The deleted registration's files: the next just-in-time config writes its own.
+  rm -f "$RDIR/.runner" "$RDIR/.credentials" "$RDIR/.credentials_rsaparams"
+}
 
-log "registering just-in-time runner"
-BODY=$(jq -n --arg n "aws-$INSTANCE_ID" --arg l "$RUNNER_LABEL" \
-  '{name: $n, runner_group_id: 1, labels: [$l], work_folder: "_work"}')
-RESP=$(gh_api -X POST "https://api.github.com/repos/$REPO/actions/runners/generate-jitconfig" -d "$BODY")
-JIT=$(echo "$RESP" | jq -r .encoded_jit_config)
-RUNNER_ID=$(echo "$RESP" | jq -r .runner.id)
-
-log "runner $RUNNER_ID started"
+# Register to the chosen repo. Its job may still go to another runner (two jobs queued at once, one
+# machine started, 2026-12-17: this machine sat idle on devops-labs while an installer build waited).
+# So after REPICK_MINUTES without a job, deregister and choose again. Leave only when no repo has a
+# waiting job, or after IDLE_TIMEOUT_MINUTES since boot without a job.
+ATTEMPT=0
+JOB_DONE=0
 cd "$RDIR"
-sudo -u runner ./run.sh --jitconfig "$JIT" &
-PID=$!
+while [ "$JOB_DONE" -eq 0 ]; do
+  if [ $(( $(date +%s) - BOOT )) -gt $(( IDLE_TIMEOUT_MINUTES * 60 )) ]; then
+    log "no job in $IDLE_TIMEOUT_MINUTES min; shutting down"
+    exit 0
+  fi
+  pick_repo
+  if [ -z "$REPO" ]; then
+    # Another runner already took the job (or it was cancelled): leave instead of idling.
+    log "no repo has a waiting job; shutting down"
+    exit 0
+  fi
+  ATTEMPT=$(( ATTEMPT + 1 ))
+  NAME="aws-$INSTANCE_ID"
+  [ "$ATTEMPT" -eq 1 ] || NAME="$NAME-$ATTEMPT" # a fresh name, in case an old registration lingers
+  log "serving $REPO as $NAME"
 
-START=$(date +%s)
-SEEN_BUSY=0
-while kill -0 "$PID" 2>/dev/null; do
-  sleep 20
-  ELAPSED=$(( $(date +%s) - START ))
-  if [ "$SEEN_BUSY" -eq 0 ]; then
-    BUSY=$(gh_api "https://api.github.com/repos/$REPO/actions/runners/$RUNNER_ID" | jq -r .busy || echo unknown)
-    [ "$BUSY" = "true" ] && SEEN_BUSY=1 && log "picked up a job"
-    if [ "$SEEN_BUSY" -eq 0 ] && [ "$ELAPSED" -gt $(( IDLE_TIMEOUT_MINUTES * 60 )) ]; then
-      log "idle for $IDLE_TIMEOUT_MINUTES min, deregistering"
-      gh_api -X DELETE "https://api.github.com/repos/$REPO/actions/runners/$RUNNER_ID" || true
+  BODY=$(jq -n --arg n "$NAME" --arg l "$RUNNER_LABEL" \
+    '{name: $n, runner_group_id: 1, labels: [$l], work_folder: "_work"}')
+  RESP=$(gh_api -X POST "https://api.github.com/repos/$REPO/actions/runners/generate-jitconfig" -d "$BODY")
+  JIT=$(echo "$RESP" | jq -r .encoded_jit_config)
+  RUNNER_ID=$(echo "$RESP" | jq -r .runner.id)
+
+  log "runner $RUNNER_ID started"
+  sudo -u runner ./run.sh --jitconfig "$JIT" &
+  PID=$!
+
+  START=$(date +%s)
+  SEEN_BUSY=0
+  while kill -0 "$PID" 2>/dev/null; do
+    sleep 20
+    NOW=$(date +%s)
+    if [ "$SEEN_BUSY" -eq 0 ]; then
+      if [ "$(runner_busy)" = "true" ]; then
+        SEEN_BUSY=1
+        log "picked up a job"
+      elif [ $(( NOW - START )) -gt $(( REPICK_MINUTES * 60 )) ] ||
+        [ $(( NOW - BOOT )) -gt $(( IDLE_TIMEOUT_MINUTES * 60 )) ]; then
+        log "no job on $REPO in $(( (NOW - START) / 60 )) min, deregistering"
+        if deregister; then
+          stop_listener
+          continue 2 # choose again (the outer loop leaves once the idle timeout has passed)
+        fi
+        # The delete was refused: if the runner took a job meanwhile, it keeps it. Otherwise the
+        # next round tries again.
+        if [ "$(runner_busy)" = "true" ]; then
+          SEEN_BUSY=1
+          log "picked up a job"
+        fi
+      fi
+    fi
+    if [ $(( NOW - START )) -gt $(( MAX_JOB_MINUTES * 60 )) ]; then
+      log "hit the $MAX_JOB_MINUTES min safety cap"
       kill "$PID" || true
+      deregister || true
       break
     fi
-  fi
-  if [ "$ELAPSED" -gt $(( MAX_JOB_MINUTES * 60 )) ]; then
-    log "hit the $MAX_JOB_MINUTES min safety cap"
-    kill "$PID" || true
-    gh_api -X DELETE "https://api.github.com/repos/$REPO/actions/runners/$RUNNER_ID" || true
-    break
-  fi
+  done
+  wait "$PID" || true
+  JOB_DONE=1
 done
-wait "$PID" || true
 log "runner exited"
 SCRIPT
 chmod 700 /opt/gh-runner/run.sh

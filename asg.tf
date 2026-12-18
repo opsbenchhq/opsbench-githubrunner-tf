@@ -1,12 +1,65 @@
 # Canonical publishes the current Ubuntu 24.04 AMI here. 24.04 matches GitHub's
 # ubuntu-latest, so actions/setup-python and friends have prebuilt binaries for it.
+# The fallback image.
 data "aws_ssm_parameter" "ubuntu_ami" {
   name = "/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id"
 }
 
+# Baked runner images in this account (AMI name gh-runner-*, tag Purpose=gh-runner-image, built with
+# Packer: every tool and the actions runner already installed), newest first. None yet: the list is
+# empty and the runners use plain Ubuntu, installing at boot. Only read to see whether there is one and
+# for the image parameter's first value.
+data "aws_ami_ids" "runner_image" {
+  owners = ["self"]
+
+  filter {
+    name   = "name"
+    values = ["gh-runner-*"]
+  }
+  filter {
+    name   = "tag:Purpose"
+    values = ["gh-runner-image"]
+  }
+  filter {
+    name   = "state"
+    values = ["available"]
+  }
+}
+
+locals {
+  has_runner_image = length(data.aws_ami_ids.runner_image.ids) > 0
+  # The SSM parameter's value is marked sensitive by the provider; a public AMI id is not a secret.
+  ubuntu_ami_id = nonsensitive(data.aws_ssm_parameter.ubuntu_ami.value)
+}
+
+# The AMI id new runners start from, once there is a baked image. The launch template names this
+# parameter, not an AMI id, and EC2 reads it at every launch: the weekly image build writes the new
+# AMI id here after a good build, so runners move to it with no apply. Terraform only gives it its first
+# value (the newest baked image, or Ubuntu while there is none) and never changes it again. To go back
+# to an older image by hand:
+#   aws ssm put-parameter --name /<name>/image-id --type String --data-type aws:ec2:image --overwrite --value ami-...
+resource "aws_ssm_parameter" "runner_image" {
+  name           = "/${var.name}/image-id"
+  description    = "AMI id new GitHub runners start from. Written by the weekly runner image build."
+  type           = "String"
+  data_type      = "aws:ec2:image"
+  insecure_value = local.has_runner_image ? data.aws_ami_ids.runner_image.ids[0] : local.ubuntu_ami_id
+
+  lifecycle {
+    ignore_changes = [insecure_value]
+  }
+}
+
+locals {
+  # With a baked image in the account: the parameter above. Without one: Canonical's public parameter,
+  # so plain Ubuntu runners always get the current Ubuntu image (a stored id would go stale). The first
+  # apply after the first image build moves the pool from the second to the first, once.
+  runner_image = local.has_runner_image ? "resolve:ssm:${aws_ssm_parameter.runner_image.name}" : "resolve:ssm:${data.aws_ssm_parameter.ubuntu_ami.name}"
+}
+
 resource "aws_launch_template" "runner" {
   name_prefix   = "${var.name}-"
-  image_id      = data.aws_ssm_parameter.ubuntu_ami.value
+  image_id      = local.runner_image
   instance_type = var.instance_type
   key_name      = var.key_name
 
@@ -50,6 +103,7 @@ resource "aws_launch_template" "runner" {
     repos                 = join(" ", local.all_repos)
     runner_label          = var.runner_label
     idle_timeout_minutes  = var.idle_timeout_minutes
+    repick_minutes        = var.repick_minutes
     max_job_minutes       = var.max_job_minutes
     keep_failed_instances = var.keep_failed_instances
   }))

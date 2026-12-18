@@ -100,9 +100,15 @@ variable "root_volume_size_gb" {
 }
 
 variable "idle_timeout_minutes" {
-  description = "A runner that has not picked up a job by this time deregisters and terminates."
+  description = "A runner that has not picked up a job this long after boot deregisters and terminates."
   type        = number
   default     = 15
+}
+
+variable "repick_minutes" {
+  description = "A registered runner that has not picked up a job after this long deregisters and registers again to the repo whose job waits longest (another runner may have taken the job it came for)."
+  type        = number
+  default     = 2
 }
 
 variable "max_job_minutes" {
@@ -127,6 +133,18 @@ variable "reconcile_interval_minutes" {
   description = "How often the scaler re-checks GitHub for queued jobs (backs up the webhook)."
   type        = number
   default     = 2
+}
+
+variable "image_builder_github_subjects" {
+  description = "OIDC subjects (sub claim, patterns allowed) of the GitHub workflows that may build and clean up the runner image in this account, e.g. repo:<owner>/<repo>:ref:refs/heads/main (use the exact form the repo sends: gh api repos/<owner>/<repo>/actions/oidc/customization/sub). Empty: no image builder role."
+  type        = list(string)
+  default     = []
+}
+
+variable "image_builder_create_oidc_provider" {
+  description = "Create GitHub's OIDC provider for the image builder role. An account holds it only once: set false when it already exists."
+  type        = bool
+  default     = true
 }
 
 variable "budget_email" {

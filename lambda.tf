@@ -76,9 +76,10 @@ resource "aws_lambda_permission" "apigw" {
 
 # ---------- Backstop schedule ----------
 
+# EventBridge wants the singular for 1: rate(1 minute).
 resource "aws_cloudwatch_event_rule" "reconcile" {
   name                = "${var.name}-reconcile"
-  schedule_expression = "rate(${var.reconcile_interval_minutes} minutes)"
+  schedule_expression = "rate(${var.reconcile_interval_minutes} ${var.reconcile_interval_minutes == 1 ? "minute" : "minutes"})"
 }
 
 resource "aws_cloudwatch_event_target" "reconcile" {

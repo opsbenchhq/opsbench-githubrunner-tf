@@ -32,7 +32,7 @@ these runners: `44859496610`.
         │
         ▼
  GitHub queues a job with  runs-on: aws-m7i
-        │  webhook (workflow_job)                      every 2 min (backstop)
+        │  webhook (workflow_job)                      every 2 minutes (backstop)
         ▼                                                      │
  API Gateway  POST /webhook ──► Lambda "gh-runners-scaler" ◄───┘ EventBridge
                                    │ 1. verify HMAC signature
@@ -41,12 +41,16 @@ these runners: `44859496610`.
                                    │    (only ever raises it, never lowers)
                                    ▼
                       Auto Scaling Group "gh-runners-asg" (min 0, max 8)
-                                   │ launches m7i-flex.large (Ubuntu 24.04)
+                                   │ launches m7i-flex.large (baked gh-runner-* image,
+                                   │ or plain Ubuntu 24.04 before the first image build)
                                    ▼
                       user-data bootstrap on the instance:
-                        install Docker, buildx, compose, git, Python, AWS CLI
+                        baked image: nothing to install (plain Ubuntu: Docker,
+                          buildx, compose, git, Python, AWS CLI, the runner)
                         read the PAT from Parameter Store
-                        register a JIT (single-job) runner with GitHub
+                        register a JIT (single-job) runner to the repo whose
+                          job has waited longest
+                        no job within 2 min: deregister, choose a repo again
                         run exactly one job
                                    │
                                    ▼
@@ -60,10 +64,11 @@ Safety nets so nothing runs (and bills) forever:
 | Situation | What happens |
 |---|---|
 | Job finishes | Instance terminates within seconds |
-| Runner gets no job within 15 min (job cancelled, taken by another runner) | Runner deregisters, instance terminates |
+| Runner gets no job within 2 min (job taken by another runner) | Runner deregisters and registers again to the repo whose job has waited longest; terminates when no repo has a waiting job |
+| Runner gets no job within 15 min of boot | Runner deregisters, instance terminates |
 | Instance alive 90 min | Hard kill, regardless of state |
 | Bootstrap script fails | Instance terminates (set `keep_failed_instances = true` to debug) |
-| Webhook missed or jobs queued while all runners busy | 2-minute backstop re-counts and scales up |
+| Webhook missed or jobs queued while all runners busy | 1-minute backstop re-counts and scales up |
 | ASG tries to rebalance or scale in | Blocked: instances are scale-in protected and `AZRebalance` is suspended, so a busy runner is never killed |
 
 ---
@@ -76,8 +81,9 @@ Safety nets so nothing runs (and bills) forever:
 |---|---|
 | `network.tf` | Security group `gh-runners-sg` (no inbound, all outbound) in the **default VPC**, subnets filtered to AZs that offer `m7i-flex.large` |
 | `iam.tf` | Instance role (read the PAT, terminate itself, SSM Session Manager) and Lambda role (read PAT + webhook secret, set ASG capacity, write logs) |
-| `asg.tf` | Launch template (Ubuntu 24.04, 50 GB gp3 encrypted, IMDSv2 hop limit 1, public IP) and ASG with mixed On-Demand/Spot policy |
-| `lambda.tf` | Lambda `gh-runners-scaler` (Python 3.13, stdlib only), HTTP API Gateway, EventBridge 2-minute rule, 7-day log group |
+| `asg.tf` | Parameter `/gh-runners/image-id` and the launch template that names it (baked `gh-runner-*` image, else Ubuntu 24.04; 50 GB gp3 encrypted, IMDSv2 hop limit 1, public IP) and ASG with mixed On-Demand/Spot policy |
+| `lambda.tf` | Lambda `gh-runners-scaler` (Python 3.13, stdlib only), HTTP API Gateway, EventBridge 1-minute rule, 7-day log group |
+| `image_builder.tf` | Optional (off by default): GitHub OIDC role `gh-runners-image-builder` for the weekly runner image build |
 | `ssm.tf` | Random webhook secret stored as SecureString `/gh-runners/devops-labs/webhook-secret`; reads the PAT parameter |
 | `github.tf` | Repo webhook on `devops-labs` for `workflow_job` events |
 | `budget.tf` | Optional monthly cost budget with email alerts |
@@ -188,7 +194,11 @@ Defaults live in `variables.tf`. The ones you are most likely to touch:
 | `on_demand_percentage_above_base` | 0 | **100** | 100 = all On-Demand (current, while on credits). 0 = Spot for runners 2+ |
 | `instance_type` | `m7i-flex.large` | same | 2 vCPU, 8 GiB |
 | `root_volume_size_gb` | 50 | 50 | gp3 disk per runner |
-| `idle_timeout_minutes` | 15 | 15 | Runner with no job terminates after this |
+| `idle_timeout_minutes` | 15 | 15 | Runner with no job this long after boot terminates |
+| `repick_minutes` | 2 | 2 | Registered runner with no job after this long chooses a repo again |
+| `reconcile_interval_minutes` | 1 | 1 | Backstop schedule of the scaler |
+| `image_builder_github_subjects` | `[]` | | OIDC subjects allowed to build runner images here (empty: no role) |
+| `image_builder_create_oidc_provider` | true | | Set false when the account already has GitHub's OIDC provider |
 | `max_job_minutes` | 90 | 90 | Hard cap per instance |
 | `runner_label` | `aws-m7i` | same | Jobs use `runs-on: aws-m7i` |
 | `budget_email` | null | set | Enables the monthly budget alert |
@@ -523,7 +533,7 @@ Each job has 8 GiB RAM and ~43 GB free disk. If a lab shard OOMs, the options ar
 | ASG + small Lambda, not the community `terraform-aws-github-runner` module | Small enough to read end to end; uses an ASG as requested |
 | Not ECS / Fargate | Lab tests need a real Docker daemon; Fargate allows no privileged containers or Docker-in-Docker |
 | Scaler only raises capacity; instances lower it themselves | The ASG never picks a busy runner to kill |
-| 2-minute reconcile backstop | Jobs queued while all runners were busy still get a runner when one frees up (verified 2026-11-21) |
+| 1-minute reconcile backstop | Jobs queued while all runners were busy still get a runner when one frees up (verified 2026-11-21) |
 | Default VPC public subnets, no NAT | NAT Gateway would cost ~$33/month idle plus data processing. Security group has no inbound rules; shell access through SSM |
 | IMDSv2, hop limit 1 | Containers started by lab tests cannot reach the instance role credentials |
 | Ubuntu 24.04, not 26.04 | Matches GitHub's `ubuntu-latest`, so `setup-python` and `setup-node` have prebuilt binaries |
@@ -533,13 +543,35 @@ Each job has 8 GiB RAM and ~43 GB free disk. If a lab shard OOMs, the options ar
 | First runner On-Demand, rest Spot | Single-job CI is reliable on the first runner; burst capacity is ~65% cheaper |
 | `publish.yaml` stays on GitHub-hosted | Multi-arch (arm64 via QEMU) builds are slow on 2 vCPU, and it only runs on tags |
 
-### Possible next step: a baked AMI
+### The baked runner image
 
-Each boot spends ~60 to 90 s installing packages. A Packer-built AMI with Docker, the
-runner, AWS CLI, Python 3.12, Node 22 and the large lab base images pre-pulled would save
-~1.5 to 2.5 min per job. Cost: ~$0.50/month for the snapshot plus rebuilding it every few
-weeks for security updates. Adding installs to the launch template's user-data does **not**
-help; it runs on every boot.
+Installing at boot took 3 to 4 minutes per runner. A Packer template (kept with the second
+pool's infrastructure, not in this repo) bakes everything the bootstrap installs into an AMI
+named `gh-runner-<date>` and tagged `Purpose=gh-runner-image`, built every week in each pool's
+account and region by a GitHub workflow that keeps the newest 2 images (and any image a launch
+template still uses).
+
+The launch template does not store an AMI id. It names a Parameter Store parameter,
+`/gh-runners/image-id` (`asg.tf`), which EC2 reads at every launch. Terraform creates the
+parameter and never changes its value afterwards; the workflow writes the new AMI id to it after
+each good build, so new runners move to the new image with no `terraform apply`. While the account
+has no baked image, the launch template names Canonical's Ubuntu 24.04 parameter instead (always
+the current Ubuntu), so `terraform apply` works before the first build.
+
+- The bootstrap sees `/etc/gh-runner-image` and installs nothing. On plain Ubuntu it installs as
+  before. If GitHub has a newer actions runner than the baked one, only the runner tarball is
+  fetched.
+- The first image needs one `terraform apply` after its build (it moves the launch template
+  from the Ubuntu parameter to `/gh-runners/image-id`). Later images need none.
+- What new runners use now:
+  `aws ssm get-parameter --name /gh-runners/image-id --query Parameter.Value --output text`
+  (`terraform output runner_image_id` shows the value at the last plan or apply).
+- To go back to an older image (the workflow keeps the newest 2):
+  `aws ssm put-parameter --name /gh-runners/image-id --type String --data-type aws:ec2:image --overwrite --value <older ami>`
+- The workflow signs in with GitHub OIDC to the role in `image_builder.tf`: set
+  `image_builder_github_subjects` in `terraform.tfvars` (and `image_builder_create_oidc_provider
+  = false` if the account already has GitHub's OIDC provider), apply, then give the workflow the
+  `image_builder_role_arn` output.
 
 ---
 

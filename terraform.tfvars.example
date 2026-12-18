@@ -13,3 +13,7 @@
 
 # budget_email       = "you@example.com"
 # budget_monthly_usd = 20
+
+# Weekly runner image build (GitHub OIDC role, off while empty). The workflow's sub claim, main only:
+# image_builder_github_subjects      = ["repo:<owner>/<repo>:ref:refs/heads/main"]
+# image_builder_create_oidc_provider = false   # when the account already has GitHub's OIDC provider
